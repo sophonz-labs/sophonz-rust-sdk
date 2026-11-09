@@ -1,0 +1,97 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes that version: the crate is consumed as a git dependency pinned to the tag,
+# not from crates.io, so the release is the tag plus a GitHub Release carrying the changelog and install snippet.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    runs-on: arc-runner-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Crate version equals the tag
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "Cargo.toml version $version does not match tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+  ci:
+    needs: verify-version
+    uses: ./.github/workflows/ci.yml
+
+  github-release:
+    needs: ci
+    runs-on: arc-runner-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The ARC runner image does not ship the GitHub CLI.
+      - name: Install gh
+        env:
+          GH_CLI_VERSION: 2.100.0
+        run: |
+          if ! command -v gh > /dev/null; then
+            mkdir -p "$RUNNER_TEMP/gh"
+            curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/gh_${GH_CLI_VERSION}_linux_amd64.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/gh" --strip-components=1
+            echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Write release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes="$RUNNER_TEMP/notes.md"
+          # The CHANGELOG.md section for this version, without its heading.
+          awk -v heading="# $version" '
+            $0 == heading { found = 1; next }
+            found && /^# / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/changelog.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/changelog.md"; then
+            echo "CHANGELOG.md has no entry for $version" >&2
+            exit 1
+          fi
+          {
+            cat "$RUNNER_TEMP/changelog.md"
+            echo
+            echo "## Install"
+            echo
+            echo "The repository is private: cargo needs read access to \`sophonz-labs/sophonz-rust-sdk\`."
+            echo "Set \`CARGO_NET_GIT_FETCH_WITH_CLI=true\` and use a git that is authenticated to GitHub."
+            echo
+            echo '```toml'
+            echo '[dependencies]'
+            echo "sophonz = { git = \"https://github.com/sophonz-labs/sophonz-rust-sdk\", tag = \"$GITHUB_REF_NAME\" }"
+            echo '```'
+          } > "$notes"
+          cat "$notes"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          fi

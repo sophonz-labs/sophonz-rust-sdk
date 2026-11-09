@@ -1,0 +1,15 @@
+[package]
+name = "sophonz"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "OpenTelemetry-based observability SDK for Rust apps, sending traces and logs to Sophonz"
+repository = "https://github.com/sophonz-labs/sophonz-rust-sdk"
+publish = false
+
+[dependencies]
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace", "logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace", "logs"] }
+opentelemetry-appender-log = "0.33"
+log = "0.4"
