@@ -110,15 +110,18 @@ pub fn init(config: Config) -> Result<Sophonz, Error> {
 
     let resource = resource(&config);
     let session_id = (config.platform == Platform::Desktop).then(session_id);
+    let stamp = Stamp { session_id };
 
-    let mut tracer_builder = SdkTracerProvider::builder().with_resource(resource.clone());
-    let mut logger_builder = SdkLoggerProvider::builder().with_resource(resource);
-    if let Some(id) = session_id {
-        tracer_builder = tracer_builder.with_span_processor(SessionProcessor(id));
-        logger_builder = logger_builder.with_log_processor(SessionProcessor(id));
-    }
-    let tracer_provider = tracer_builder.with_batch_exporter(span_exporter).build();
-    let logger_provider = logger_builder.with_batch_exporter(log_exporter).build();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_resource(resource.clone())
+        .with_span_processor(stamp)
+        .with_batch_exporter(span_exporter)
+        .build();
+    let logger_provider = SdkLoggerProvider::builder()
+        .with_resource(resource)
+        .with_log_processor(stamp)
+        .with_batch_exporter(log_exporter)
+        .build();
 
     opentelemetry::global::set_tracer_provider(tracer_provider.clone());
     install_panic_hook(logger_provider.clone());
@@ -211,13 +214,21 @@ fn session_id() -> &'static str {
     })
 }
 
-#[derive(Debug)]
-struct SessionProcessor(&'static str);
+/// Runs before the batch exporters: adds `session.id` (desktop) and gives every log record a
+/// `timestamp`. The `log` bridge only sets `observed_timestamp`, and the collector's ClickHouse
+/// exporter writes `Timestamp` alone, so a record without one lands in 1970 and the table's TTL
+/// drops it at once.
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    session_id: Option<&'static str>,
+}
 
-impl SpanProcessor for SessionProcessor {
+impl SpanProcessor for Stamp {
     fn on_start(&self, span: &mut Span, _cx: &Context) {
         use opentelemetry::trace::Span as _;
-        span.set_attribute(KeyValue::new("session.id", self.0));
+        if let Some(id) = self.session_id {
+            span.set_attribute(KeyValue::new("session.id", id));
+        }
     }
     fn on_end(&self, _span: SpanData) {}
     fn force_flush(&self) -> OTelSdkResult {
@@ -228,9 +239,14 @@ impl SpanProcessor for SessionProcessor {
     }
 }
 
-impl LogProcessor for SessionProcessor {
+impl LogProcessor for Stamp {
     fn emit(&self, data: &mut SdkLogRecord, _scope: &opentelemetry::InstrumentationScope) {
-        data.add_attribute("session.id", self.0);
+        if data.timestamp().is_none() {
+            data.set_timestamp(std::time::SystemTime::now());
+        }
+        if let Some(id) = self.session_id {
+            data.add_attribute("session.id", id);
+        }
     }
     fn force_flush(&self) -> OTelSdkResult {
         Ok(())
@@ -281,6 +297,17 @@ mod tests {
         let id = session_id();
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    }
+
+    #[test]
+    fn stamp_fills_missing_log_timestamp() {
+        let provider = SdkLoggerProvider::builder().build();
+        let logger = provider.logger("t");
+        let mut record = logger.create_log_record();
+        assert!(record.timestamp().is_none());
+        let scope = opentelemetry::InstrumentationScope::builder("t").build();
+        Stamp { session_id: None }.emit(&mut record, &scope);
+        assert!(record.timestamp().is_some());
     }
 
     #[test]

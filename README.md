@@ -8,7 +8,7 @@ The crate is not on crates.io. Add it as a git dependency pinned to a tag:
 
 ```toml
 [dependencies]
-sophonz = { git = "https://github.com/sophonz-labs/sophonz-rust-sdk", tag = "v0.1.0" }
+sophonz = { git = "https://github.com/sophonz-labs/sophonz-rust-sdk", tag = "v0.1.1" }
 ```
 
 The repository is private, so cargo needs read access. Set `CARGO_NET_GIT_FETCH_WITH_CLI=true` and use a git that is authenticated to GitHub.
