@@ -1,15 +1,54 @@
 [package]
 name = "sophonz"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "OpenTelemetry-based observability SDK for Rust apps, sending traces and logs to Sophonz"
+description = "OpenTelemetry-based observability SDK for Rust apps, sending traces, metrics and logs to Sophonz"
 repository = "https://github.com/sophonz-labs/sophonz-rust-sdk"
 publish = false
 
+[features]
+tower = ["dep:http", "dep:tower-layer", "dep:tower-service", "dep:opentelemetry-http"]
+axum = ["tower", "dep:axum"]
+actix-web = ["dep:actix-web"]
+reqwest = ["dep:reqwest", "dep:opentelemetry-http"]
+tracing = ["dep:tracing", "dep:tracing-subscriber", "dep:tracing-opentelemetry", "dep:opentelemetry-appender-tracing"]
+
 [dependencies]
 opentelemetry = "0.33"
-opentelemetry_sdk = { version = "0.33", features = ["trace", "logs"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "logs", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace", "logs", "metrics"] }
 opentelemetry-appender-log = "0.33"
 log = "0.4"
+
+opentelemetry-http = { version = "0.33", default-features = false, optional = true }
+http = { version = "1", optional = true }
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
+axum = { version = "0.8", default-features = false, features = ["matched-path"], optional = true }
+actix-web = { version = "4", default-features = false, optional = true }
+reqwest = { version = "0.13", default-features = false, optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
+opentelemetry-appender-tracing = { version = "0.33", optional = true }
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "trace", "metrics"] }
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tower = { version = "0.5", features = ["util"] }
+# `axum::serve` in the example needs these.
+axum = { version = "0.8", default-features = false, features = ["matched-path", "tokio", "http1"] }
+
+[[example]]
+name = "axum"
+required-features = ["axum"]
+
+[[test]]
+name = "axum"
+required-features = ["axum"]
+
+[[test]]
+name = "integrations"
+required-features = ["actix-web", "reqwest", "tracing"]

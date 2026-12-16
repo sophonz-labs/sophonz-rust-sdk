@@ -1,21 +1,40 @@
-//! Sophonz SDK for Rust: OpenTelemetry traces and logs sent to the Sophonz collector over OTLP http/protobuf.
+//! Sophonz SDK for Rust: OpenTelemetry traces, metrics and logs sent to the Sophonz collector over
+//! OTLP http/protobuf.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{
-    ExporterBuildError, LogExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+    ExporterBuildError, LogExporter, MetricExporter, Protocol, SpanExporter, WithExportConfig,
+    WithHttpConfig,
 };
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider};
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
 use opentelemetry_sdk::Resource;
 
 pub use opentelemetry;
+
+mod redact;
+#[cfg(any(feature = "tower", feature = "actix-web"))]
+mod server;
+#[cfg(feature = "tracing")]
+mod tracing_bridge;
+
+#[cfg(feature = "actix-web")]
+pub mod actix;
+#[cfg(feature = "axum")]
+pub mod axum;
+#[cfg(feature = "reqwest")]
+pub mod reqwest;
+#[cfg(feature = "tower")]
+pub mod tower;
 
 const DEFAULT_ENDPOINT: &str = "https://in.sophonz.ai";
 const MAX_STACKTRACE: usize = 16 * 1024;
@@ -36,6 +55,15 @@ pub struct Config {
     pub platform: Platform,
     /// Collector base URL, default `https://in.sophonz.ai`.
     pub endpoint: Option<String>,
+    /// Request paths that get no server span or metric. A trailing `*` matches a prefix.
+    pub excluded_paths: Vec<String>,
+    /// Redact `user:password@` and sensitive query parameter values in `url.full`, `http.url`,
+    /// `url.query` and `http.target`. Default `true`.
+    pub sanitize_urls: bool,
+    /// Query parameter names redacted in addition to the 19 defaults.
+    pub redact_query_params: Vec<String>,
+    /// Span and log attribute keys whose values become `REDACTED`. A trailing `*` matches a prefix.
+    pub redact_attributes: Vec<String>,
 }
 
 impl Config {
@@ -52,7 +80,49 @@ impl Config {
             deployment_environment: None,
             platform,
             endpoint: None,
+            excluded_paths: Vec::new(),
+            sanitize_urls: true,
+            redact_query_params: Vec::new(),
+            redact_attributes: Vec::new(),
         }
+    }
+
+    /// Reads the same variables as the Python SDK. `platform` is `Server`; `service_key` is empty
+    /// when `SOPHONZ_API_KEY` is unset.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let get = |k: &str| {
+            lookup(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let list = |k: &str| -> Vec<String> {
+            get(k)
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut config = Config::new(
+            get("SOPHONZ_API_KEY").unwrap_or_default(),
+            get("OTEL_SERVICE_NAME").unwrap_or_else(|| "unknown_service".into()),
+            Platform::Server,
+        );
+        config.service_version = get("OTEL_SERVICE_VERSION");
+        config.service_namespace = get("SOPHONZ_SERVICE_NAMESPACE");
+        config.deployment_environment = get("SOPHONZ_DEPLOYMENT_ENVIRONMENT");
+        config.endpoint = get("OTEL_EXPORTER_OTLP_ENDPOINT");
+        config.excluded_paths = list("SOPHONZ_EXCLUDED_PATHS");
+        config.redact_query_params = list("SOPHONZ_REDACT_QUERY_PARAMS");
+        config.redact_attributes = list("SOPHONZ_REDACT_ATTRIBUTES");
+        config
     }
 }
 
@@ -81,8 +151,25 @@ impl From<ExporterBuildError> for Error {
 
 pub struct Sophonz {
     tracer_provider: SdkTracerProvider,
+    meter_provider: SdkMeterProvider,
     logger_provider: SdkLoggerProvider,
     session_id: Option<&'static str>,
+}
+
+/// `init(Config::from_env())`, except that a missing `SOPHONZ_API_KEY` gives a handle that sends
+/// nothing instead of an error, so the app runs unchanged without a key.
+pub fn init_from_env() -> Result<Sophonz, Error> {
+    let config = Config::from_env();
+    if !config.service_key.is_empty() {
+        return init(config);
+    }
+    set_shared(&config);
+    Ok(Sophonz {
+        tracer_provider: SdkTracerProvider::builder().build(),
+        meter_provider: SdkMeterProvider::builder().build(),
+        logger_provider: SdkLoggerProvider::builder().build(),
+        session_id: None,
+    })
 }
 
 pub fn init(config: Config) -> Result<Sophonz, Error> {
@@ -101,6 +188,12 @@ pub fn init(config: Config) -> Result<Sophonz, Error> {
         .with_endpoint(format!("{base}/v1/traces"))
         .with_headers(headers.clone())
         .build()?;
+    let metric_exporter = MetricExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(format!("{base}/v1/metrics"))
+        .with_headers(headers.clone())
+        .build()?;
     let log_exporter = LogExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
@@ -111,26 +204,66 @@ pub fn init(config: Config) -> Result<Sophonz, Error> {
     let resource = resource(&config);
     let session_id = (config.platform == Platform::Desktop).then(session_id);
     let stamp = Stamp { session_id };
+    let redactor = redact::Redactor::new(&config);
 
+    // The sampler comes from OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG: the SDK's default
+    // config reads them.
     let tracer_provider = SdkTracerProvider::builder()
         .with_resource(resource.clone())
         .with_span_processor(stamp)
-        .with_batch_exporter(span_exporter)
+        .with_batch_exporter(redact::Spans {
+            inner: span_exporter,
+            redactor: redactor.clone(),
+        })
+        .build();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_resource(resource.clone())
+        .with_periodic_exporter(metric_exporter)
         .build();
     let logger_provider = SdkLoggerProvider::builder()
         .with_resource(resource)
         .with_log_processor(stamp)
+        .with_log_processor(redact::Logs::new(redactor))
         .with_batch_exporter(log_exporter)
         .build();
 
     opentelemetry::global::set_tracer_provider(tracer_provider.clone());
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+    set_shared(&config);
     install_panic_hook(logger_provider.clone());
 
     Ok(Sophonz {
         tracer_provider,
+        meter_provider,
         logger_provider,
         session_id,
     })
+}
+
+static EXCLUDED_PATHS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// State the integrations read when they are built: W3C trace context propagation and excluded paths.
+fn set_shared(config: &Config) {
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    if let Ok(mut paths) = EXCLUDED_PATHS.write() {
+        paths.clone_from(&config.excluded_paths);
+    }
+}
+
+#[cfg_attr(not(any(feature = "tower", feature = "actix-web")), allow(dead_code))]
+fn excluded_paths() -> Arc<[String]> {
+    EXCLUDED_PATHS
+        .read()
+        .map(|p| p.as_slice().into())
+        .unwrap_or_default()
+}
+
+/// Exact match, or a prefix match when `pattern` ends with `*`.
+fn matches(pattern: &str, s: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => s.starts_with(prefix),
+        None => pattern == s,
+    }
 }
 
 impl Sophonz {
@@ -147,7 +280,7 @@ impl Sophonz {
         self.session_id
     }
 
-    /// Flushes and shuts down both providers. Dropping the handle does the same.
+    /// Flushes and shuts down the providers. Dropping the handle does the same.
     pub fn shutdown(self) {
         drop(self);
     }
@@ -156,6 +289,7 @@ impl Sophonz {
 impl Drop for Sophonz {
     fn drop(&mut self) {
         let _ = self.tracer_provider.shutdown();
+        let _ = self.meter_provider.shutdown();
         let _ = self.logger_provider.shutdown();
     }
 }
@@ -321,5 +455,47 @@ mod tests {
             r.get(&Key::new("deployment.environment.name")),
             Some("production".into())
         );
+    }
+
+    #[test]
+    fn config_from_env() {
+        let vars = HashMap::from([
+            ("SOPHONZ_API_KEY", " key "),
+            ("OTEL_SERVICE_NAME", "api"),
+            ("OTEL_SERVICE_VERSION", "1.2.3"),
+            ("SOPHONZ_SERVICE_NAMESPACE", ""),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+            ("SOPHONZ_EXCLUDED_PATHS", "/health, ,/metrics,/static/*"),
+            ("SOPHONZ_REDACT_QUERY_PARAMS", "sig"),
+            (
+                "SOPHONZ_REDACT_ATTRIBUTES",
+                "app.email,http.request.header.*",
+            ),
+        ]);
+        let c = Config::from_lookup(|k| vars.get(k).map(|v| v.to_string()));
+        assert_eq!(c.service_key, "key");
+        assert_eq!(c.service_name, "api");
+        assert_eq!(c.service_version.as_deref(), Some("1.2.3"));
+        assert_eq!(c.service_namespace, None);
+        assert_eq!(c.deployment_environment, None);
+        assert_eq!(c.platform, Platform::Server);
+        assert_eq!(c.endpoint.as_deref(), Some("http://localhost:4318"));
+        assert_eq!(c.excluded_paths, ["/health", "/metrics", "/static/*"]);
+        assert_eq!(c.redact_query_params, ["sig"]);
+        assert_eq!(c.redact_attributes, ["app.email", "http.request.header.*"]);
+        assert!(c.sanitize_urls);
+
+        let empty = Config::from_lookup(|_| None);
+        assert_eq!(empty.service_key, "");
+        assert_eq!(empty.service_name, "unknown_service");
+        assert!(empty.excluded_paths.is_empty());
+    }
+
+    #[test]
+    fn pattern_matching() {
+        assert!(matches("/health", "/health"));
+        assert!(!matches("/health", "/healthz"));
+        assert!(matches("/static/*", "/static/app.js"));
+        assert!(!matches("/static/*", "/api"));
     }
 }
